@@ -33,6 +33,7 @@ title: "Security"
     * I'm not robot
     * Rate Limitinig
     * Malicious Network Protection
+- 深入防機器人、WAF 指紋（JA3/JA4）、瀏覽器自動化偵測、DOM `isTrusted` 與 CAPTCHA / Privacy Pass 機制，見 [Bot Management & Anti-Bot](/security/bot-management)
 
 ### XSS - Cross Site Scripting
 

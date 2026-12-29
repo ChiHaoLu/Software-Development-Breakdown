@@ -45,6 +45,9 @@ HTTP/3    QUIC : stream A ── stream B ── stream C    各自獨立，A �
 
 這也是為什麼要**重用連線**、用 CDN 把 server 搬到離使用者近的地方：RTT 是光速和距離決定的，程式寫再快也省不掉。
 
+> **補充：利用 HTTP `Date` Header 估算伺服器時間**
+> 伺服器回應裡的 `Date` header（精度到秒）與 `Age`（CDN 快取已過秒數）常用於快取過期計算，也常搭配 RTT 修正來對齊遠端伺服器時鐘（如 Cristian's Algorithm 與 `WebServerClock`），詳見 [Time & Clock Synchronization](/system/distributed#time--clock-synchronization)。
+
 ## 延伸閱讀
 
 - [MDN: An overview of HTTP](https://developer.mozilla.org/en-US/docs/Web/HTTP/Overview)

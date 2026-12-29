@@ -152,6 +152,89 @@ Leader A 醒來 ──▶ 寫入（token 33）✗ 儲存端已經看過 34，拒
 
 > 單靠 lease 到期時間不夠安全，因為各台機器的時鐘不一定準，停頓也可能發生在「檢查完 lease 還有效」和「真的寫入」之間。需要正確性的場景，一定要讓儲存端也檢查 fencing token。
 
+## Time & Clock Synchronization
+
+在單機上我們習以為常地呼叫 `time.Now()`，但在分散式系統裡，**「現在幾點」和「A 跟 B 誰先發生」其實是最棘手的問題之一**。不只分散式鎖、資料庫多版本讀取會踩坑，就連搶票、限時開賣或 JWT 過期驗證，只要本機時鐘和遠端伺服器差了一兩秒，行為就會完全不對。
+
+### 為什麼每台機器的時鐘都不一樣？
+
+電腦靠主機板上的**石英晶體振盪器（Quartz Oscillator）**計時，但受溫度、老化與製造公差影響，每台機器的頻率都有微小的 **Clock Drift（時鐘漂移）**，典型誤差在 **10～100 ppm**（百萬分之幾）——換句話說，一天就可能快或慢上 **1～8 秒**。
+
+作業系統因此提供兩種截然不同的時鐘：
+
+| 時鐘類型 | Linux API / 例子 | 特性 | 適合用途 |
+| --- | --- | --- | --- |
+| **Wall Clock（Time-of-day）** | `CLOCK_REALTIME`、JS `Date.now()` | 表示真實日曆時間，會被 NTP 校正，**可能突然往前跳、甚至往回倒退** | 記錄日誌時間戳、顯示給人類看、比對跨機器日期 |
+| **Monotonic Clock（單調時鐘）** | `CLOCK_MONOTONIC`、JS `performance.now()`、Go `time.Since()` | 只會單調往前走，不會倒退，但起點無跨機意義 | 計算 timeout、量測 API 耗時（RTT）、lease 剩餘時間 |
+
+> 千萬不要用兩個 `Date.now()` 或 `CLOCK_REALTIME` 相減來算 timeout 或耗時：只要中間剛好發生一次 NTP 校正，算出來的耗時可能是負數，或讓原本 5 秒的 timeout 瞬間過期。
+
+### 經典同步演算法：Cristian's Algorithm 與 NTP
+
+要讓 client 估算遠端 server 的時間，必須扣掉網路傳輸時間（RTT）：
+
+#### 1. Cristian's Algorithm（1989）
+
+最直覺的單向校正模型：client 在本地時間 `t0` 送出查詢，server 回傳自己當下的時間 `T_s`，client 在 `t1` 收到回應。
+
+```text
+Client:  t0 ──────────────────────────────▶ t1
+           ╲                              ╱
+            ╲  request        response   ╱
+             ▼                          ╱
+Server:       ─────── T_s ─────────────▶
+```
+
+假設來回網路延遲對稱，估算目前 server 時間為：
+
+```text
+RTT   = t1 - t0
+T_est = T_s + RTT / 2
+```
+
+若已知網路單程最小物理延遲為 `t_min`（光速與路由下界），這次估計的最大誤差範圍就是 `±(RTT / 2 - t_min)`。這也解釋了為何網路延遲越低、抖動（jitter）越小，對時就越精準。
+
+#### 2. NTP（Network Time Protocol, RFC 5905）
+
+實務上整個網際網路都靠 **NTP** 維持毫秒級同步。NTP 透過 **Stratum（層級）** 樹狀架構從原子鐘 / GPS（Stratum 0 → Stratum 1）逐層向下分發，並使用**四個時間戳**來排除 server 本身的處理時間：
+
+```text
+Client:  T1 (送出) ─────────────────────────────────▶ T4 (收到)
+            ╲                                       ╱
+Server:      ───▶ T2 (收到) ──── 處理 ──── T3 (回傳) ──▶
+
+來回網路延遲  δ = (T4 - T1) - (T3 - T2)
+兩端時鐘偏差  θ = ((T2 - T1) + (T3 - T4)) / 2
+```
+
+NTP 拿到偏差後，調整本機時鐘有兩種策略：
+
+- **Slew（微調頻率）**：偏差小時（例如 < 128ms），略微加快或放慢時鐘滴答頻率，讓時間平滑追上，**不會出現時間倒退**。
+- **Step（直接跳變）**：偏差太大時直接重設時間，可能導致依賴 wall clock 的程式異常。
+
+### 實務案例：用 HTTP `Date` Header 對齊目標伺服器時間
+
+像開源工具 [WebServerClock](https://github.com/andrew0928/WebServerClock) 這類精準對時工具（常用於搶票、限時秒殺或測試限時活動），原理本質上就是 **應用層的 Cristian's Algorithm**：對目標網站發送 `HEAD` / `GET` 請求，讀取 HTTP 回應標頭裡的 `Date` 欄位（見 [HTTP](/network/http)）。
+
+但實作上會遇到三個真實世界的工程細節：
+
+1. **1 秒解析度的量化誤差（Quantization Error）**：RFC 9110 規定 HTTP `Date` 格式只精確到秒（例如 `Date: Tue, 29 Dec 2026 04:00:00 GMT`），單次查詢光截斷誤差就高達 0～999 ms。解法是連續送出輕量探測請求，捕捉 `Date` **從 `T` 跳到 `T+1` 的邊界瞬間（tick boundary）**，再搭配 `RTT / 2` 修正，即可把誤差壓縮到數十毫秒內。
+2. **CDN 與快取陷阱**：如果請求打到 CDN（如 Cloudflare / CloudFront）的快取靜態資源，回應裡的 `Date` 可能是**資源被快取那一刻的舊時間**，這時要同時參考 `Age` header，或針對不快取的動態端點／加上 cache-busting 參數探測。
+3. **跨機群時鐘不一致**：大型網站背後有多台應用伺服器，即便都跑 NTP，各台之間仍可能存在數十毫秒的偏差；這也是為什麼準點觸發系統往往需要同時考慮網路 RTT 與容錯重試。
+
+### 學術深入：物理時鐘的極限與邏輯時鐘
+
+因為網路延遲永遠不對稱、NTP 誤差無法降到零，**分散式系統無法只靠物理時鐘來判斷全系統事件的嚴格先後順序**。學術界與現代分散式資料庫發展出兩條路線：
+
+| 路線 | 代表機制 | 核心思想 | 實際系統 |
+| --- | --- | --- | --- |
+| **邏輯時鐘（放棄物理時間）** | **Lamport Timestamps**（1978） | 只靠單調遞增計數器記錄因果關係（happens-before，`a → b` 則 `L(a) < L(b)`），無法反向推論無因果事件誰先發生 | 分散式日誌、基礎共識協定 |
+| **向量時鐘** | **Vector Clocks** | 每個節點維護一張全節點計數向量，可精確偵測兩個事件是「有因果」還是「並行衝突（concurrent）」 | Amazon Dynamo（2007）、Riak |
+| **混合邏輯時鐘** | **HLC（Hybrid Logical Clocks）** | 結合物理時間與邏輯計數器：正常情況貼近真實時間，時鐘回退或同毫秒多事件時由邏輯部分遞增兜底 | CockroachDB、MongoDB、YugabyteDB |
+| **硬體限界物理時鐘** | **Google TrueTime** | 每個資料中心配原子鐘 + GPS，不回傳單一時間點，而是回傳誤差區間 `[earliest, latest]`（不確定度 `ε` 約 1～7ms）；寫入前做 **Commit Wait** 等滿 `2ε`，用延遲換取跨洲外部一致性 | Google Spanner（OSDI 2012） |
+
+> 這也是為什麼 [Leader Election](#最大的風險split-brain) 不能只靠物理時間判斷 lease 過期，必須搭配單調遞增的 fencing token（邏輯順序）。
+
 ## Reference
 
 - [Consistent Hashing Explained | ByteByteGo](https://bytebytego.com/guides/consistent-hashing/)
@@ -159,3 +242,7 @@ Leader A 醒來 ──▶ 寫入（token 33）✗ 儲存端已經看過 34，拒
 - [The Raft Consensus Algorithm](https://raft.github.io/)（有互動式的視覺化）
 - [Kubernetes: Leases](https://kubernetes.io/docs/concepts/architecture/leases/)
 - [Martin Kleppmann: How to do distributed locking](https://martin.kleppmann.com/2016/02/08/how-to-do-distributed-locking.html)
+- [andrew0928/WebServerClock](https://github.com/andrew0928/WebServerClock)（透過 HTTP `Date` header 校正目標伺服器時間）
+- [RFC 5905: Network Time Protocol Version 4](https://datatracker.ietf.org/doc/html/rfc5905)
+- Leslie Lamport (1978), *Time, Clocks, and the Ordering of Events in a Distributed System*, Communications of the ACM
+- James C. Corbett et al. (2012), *Spanner: Google's Globally-Distributed Database*, OSDI 2012
